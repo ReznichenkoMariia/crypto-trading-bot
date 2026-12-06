@@ -16,6 +16,7 @@ class FakeBinanceAPI:
     def __init__(self):
         self.price_windows = {}
         self.exchange_symbols = []
+        self.futures_exchange_symbols = []
         self.tickers_24h = {}
         self.first_klines = {}
         self.klines_map = {}
@@ -46,6 +47,9 @@ class FakeBinanceAPI:
 
     def get_exchange_info(self):
         return {'symbols': self.exchange_symbols}
+
+    def get_futures_exchange_info(self):
+        return {'symbols': self.futures_exchange_symbols}
 
     def get_first_listing_kline(self, symbol):
         return self.first_klines.get(symbol.upper())
@@ -416,17 +420,19 @@ class TestCryptoTradingBot(unittest.IsolatedAsyncioTestCase):
         finally:
             await tg_bot.bot.session.close()
 
-    # 8. Manual addition of coins outside the default list
+    # 8. Manual addition of coins outside the default list (incl. 1-letter, 1000* and Futures-only)
     async def test_manual_coin_addition(self):
-        valid, invalid = trading_bot.parse_coin_symbols('tia, $ENA fet/usdt JUPUSDT tia usdt ???')
-        self.assertEqual(valid, ['TIAUSDT', 'ENAUSDT', 'FETUSDT', 'JUPUSDT'])
-        self.assertEqual(invalid, ['usdt', '???'])
+        valid, invalid = trading_bot.parse_coin_symbols('tia, $ENA fet/usdt JUPUSDT s tia usdt 123 ???')
+        self.assertEqual(valid, ['TIAUSDT', 'ENAUSDT', 'FETUSDT', 'JUPUSDT', 'SUSDT'])
+        self.assertEqual(invalid, ['usdt', '123', '???'])
 
         self.fake_binance.tickers_24h = {
-            'BTCUSDT': {'price': 96000.0, 'change': 1.0, 'volume': 1, 'quote_volume': 1e9, 'high': 1, 'low': 1, 'count': 1000},
-            'TIAUSDT': {'price': 5.2, 'change': 3.1, 'volume': 1, 'quote_volume': 4e7, 'high': 5.5, 'low': 5.0, 'count': 9000},
-            'ENAUSDT': {'price': 0.8, 'change': -1.2, 'volume': 1, 'quote_volume': 2e7, 'high': 0.9, 'low': 0.7, 'count': 8000},
-            'HALTEDUSDT': {'price': 1.0, 'change': 0.0, 'volume': 0, 'quote_volume': 0.0, 'high': 1, 'low': 1, 'count': 0},
+            'BTCUSDT': {'price': 96000.0, 'change': 1.0, 'volume': 1, 'quote_volume': 1e9, 'high': 1, 'low': 1, 'count': 1000, 'market': 'spot'},
+            'TIAUSDT': {'price': 5.2, 'change': 3.1, 'volume': 1, 'quote_volume': 4e7, 'high': 5.5, 'low': 5.0, 'count': 9000, 'market': 'spot'},
+            'ENAUSDT': {'price': 0.8, 'change': -1.2, 'volume': 1, 'quote_volume': 2e7, 'high': 0.9, 'low': 0.7, 'count': 8000, 'market': 'spot'},
+            'FARTCOINUSDT': {'price': 1.15, 'change': 12.4, 'volume': 1, 'quote_volume': 8e7, 'high': 1.25, 'low': 0.98, 'count': 45000, 'market': 'futures'},
+            '1000RATSUSDT': {'price': 0.09, 'change': 5.0, 'volume': 1, 'quote_volume': 1e7, 'high': 0.1, 'low': 0.08, 'count': 12000, 'market': 'futures'},
+            'HALTEDUSDT': {'price': 1.0, 'change': 0.0, 'volume': 0, 'quote_volume': 0.0, 'high': 1, 'low': 1, 'count': 0, 'market': 'spot'},
         }
         tg_bot = trading_bot.TelegramBot(
             '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk', database=self.db, binance_api=self.fake_binance
@@ -459,6 +465,23 @@ class TestCryptoTradingBot(unittest.IsolatedAsyncioTestCase):
             other_cbs = [b.callback_data for row in tg_bot.get_paginated_symbols_keyboard('price', 0, 78, 'en').inline_keyboard for b in row]
             self.assertNotIn('price_TIAUSDT', other_cbs)
 
+            # Futures-only coin & 1000* contract alias resolution
+            fut_res = tg_bot.add_custom_coins_for_user(77, 'FARTCOIN rats')
+            self.assertEqual(fut_res['added'], ['FARTCOINUSDT', '1000RATSUSDT'])
+            fut_dup = tg_bot.add_custom_coins_for_user(77, 'rats')
+            self.assertEqual(fut_dup['existing'], ['1000RATSUSDT'])
+
+            # Futures-only coin is NOT pruned as DELISTED during new-coin exchange scan
+            self.fake_binance.exchange_symbols = [
+                {'symbol': 'BTCUSDT', 'status': 'TRADING', 'quoteAsset': 'USDT', 'baseAsset': 'BTC'},
+            ]
+            self.fake_binance.futures_exchange_symbols = [
+                {'symbol': 'FARTCOINUSDT', 'status': 'TRADING', 'quoteAsset': 'USDT', 'baseAsset': 'FARTCOIN'},
+            ]
+            analyzer = trading_bot.NewCoinAnalyzer(self.fake_binance, self.db, min_symbols_for_prune=1)
+            analyzer.discover_and_analyze_new_coins()
+            self.assertNotEqual(self.db.get_coin('FARTCOINUSDT').potential_rating, 'DELISTED')
+
             # Exchange unavailable -> error message, nothing added
             self.fake_binance.tickers_24h = {}
             failed = tg_bot.add_custom_coins_for_user(77, 'SUI')
@@ -473,7 +496,67 @@ class TestCryptoTradingBot(unittest.IsolatedAsyncioTestCase):
         finally:
             await tg_bot.bot.session.close()
 
-    # 9. RSI edge case & ML training
+    # 9. BinanceAPI Spot-first + USD-M Futures automatic fallback
+    def test_binance_api_futures_fallback(self):
+        api = object.__new__(trading_bot.BinanceAPI)
+        api.api_key = ''
+        api.api_secret = ''
+        api.base_url = 'https://api.binance.com/api/v3'
+        api.futures_base_url = 'https://fapi.binance.com/fapi/v1'
+        api._bulk_lock = trading_bot.threading.Lock()
+        api._bulk_cache = {}
+        api._bulk_cache_ts = 0.0
+        api._futures_only_symbols = set()
+
+        calls = []
+
+        def fake_req(endpoint, params=None, signed=False, base_url=None, quiet_400=False):
+            target = base_url or api.base_url
+            calls.append((target, endpoint, dict(params or {})))
+            if endpoint == 'ticker/24hr' and not params:
+                if target == api.base_url:
+                    return [
+                        {'symbol': 'BTCUSDT', 'lastPrice': '96000', 'priceChangePercent': '2.0',
+                         'volume': '100', 'quoteVolume': '9600000', 'highPrice': '97000', 'lowPrice': '95000', 'count': 5000},
+                    ]
+                return [
+                    {'symbol': 'BTCUSDT', 'lastPrice': '96050', 'priceChangePercent': '2.1',
+                     'volume': '200', 'quoteVolume': '19200000', 'highPrice': '97050', 'lowPrice': '95050', 'count': 8000},
+                    {'symbol': 'BTCUSDT_261225', 'lastPrice': '99000', 'priceChangePercent': '1.0',
+                     'volume': '10', 'quoteVolume': '990000', 'highPrice': '99500', 'lowPrice': '98500', 'count': 50},
+                    {'symbol': 'FARTCOINUSDT', 'lastPrice': '1.23', 'priceChangePercent': '9.5',
+                     'volume': '500000', 'quoteVolume': '615000', 'highPrice': '1.30', 'lowPrice': '1.10', 'count': 3200},
+                ]
+            if endpoint == 'ticker/24hr' and params.get('symbol') == 'KASUSDT':
+                if target == api.base_url:
+                    return {'error': '400 Bad Request', 'status_code': 400}
+                return {'symbol': 'KASUSDT', 'lastPrice': '0.15', 'priceChangePercent': '4.2', 'count': 1200}
+            return {'error': 'not found', 'status_code': 400}
+
+        api._make_request = fake_req
+
+        tickers = api.get_all_24hr_tickers(force_refresh=True)
+        self.assertEqual(tickers['BTCUSDT']['price'], 96000.0)
+        self.assertEqual(tickers['BTCUSDT']['market'], 'spot')
+        self.assertEqual(tickers['FARTCOINUSDT']['price'], 1.23)
+        self.assertEqual(tickers['FARTCOINUSDT']['market'], 'futures')
+        self.assertNotIn('BTCUSDT_261225', tickers)
+        self.assertIn('FARTCOINUSDT', api._futures_only_symbols)
+
+        # Uncached futures-only symbol falls back from Spot 400 to Futures and caches routing
+        calls.clear()
+        kas = api.get_24hr_ticker('KASUSDT')
+        self.assertEqual(kas['lastPrice'], '0.15')
+        self.assertEqual(len(calls), 2)
+        self.assertIn('KASUSDT', api._futures_only_symbols)
+
+        calls.clear()
+        kas2 = api.get_24hr_ticker('KASUSDT')
+        self.assertEqual(kas2['lastPrice'], '0.15')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], api.futures_base_url)
+
+    # 10. RSI edge case & ML training
     def test_rsi_all_gains_and_ml_training(self):
         self.assertEqual(trading_bot.TradingSignalGenerator.calculate_rsi([float(i) for i in range(1, 25)]), 100.0)
         predictor = trading_bot.MLPredictor()

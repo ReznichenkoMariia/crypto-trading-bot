@@ -1,10 +1,10 @@
 # Crypto Trading Bot
 
-Asynchronous Telegram bot for Binance spot market monitoring, combined technical and ML signal generation, automated AI verification of external signal channels, and new-listing screening.
+Asynchronous Telegram bot for Binance market monitoring (Spot with automatic USD-M Futures fallback), combined technical and ML signal generation, automated AI verification of external signal channels, and new-listing screening.
 
 ## How It Works
 
-- **Exchange as Primary Source:** All prices, 24h tickers, order books, historical klines, and listing metadata are retrieved from the Binance Spot API (`/api/v3`). Delisted pairs are detected and pruned automatically.
+- **Exchange as Primary Source:** All prices, 24h tickers, order books, historical klines, and listing metadata are retrieved from the Binance Spot API (`/api/v3`), with automatic fallback to USD-M Futures (`/fapi/v1`) for futures-only coins. Delisted pairs are detected and pruned automatically.
 - **Signal Generation:** Produces structured `BUY` / `SELL` / `HOLD` signals with confidence scores by combining technical indicators (RSI, MACD, Bollinger Bands), 22 candlestick and chart patterns, verified-source sentiment, and a periodically retrained `RandomForestClassifier`.
 - **AI Source Verification & Ranking:** Extracts trading claims from public Telegram channels (using Gemini, an OpenAI-compatible API, or built-in multilingual NLP), verifies entry prices, directions, and targets against Binance market history within internal error margins, scores each source by accuracy and freshness, and automatically replaces underperforming or stale sources.
 - **New Listings Analysis:** Progressively identifies newly listed Binance USDT pairs and computes a `0–100` potential score from liquidity, spread, order-book imbalance, post-listing trend, 24h momentum, volume acceleration, and volatility. High-scoring listings (`>= 60`) are added to the general watchlist automatically.

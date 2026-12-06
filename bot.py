@@ -139,7 +139,11 @@ def parse_coin_symbols(raw: str, limit: int = 10, quote_asset: str = 'USDT') -> 
         if not token:
             continue
         cleaned = re.sub(r'[$#/\-_.]', '', token).upper()
-        if cleaned == quote_asset or not re.fullmatch(r'[A-Z0-9]{2,20}', cleaned):
+        if (
+            cleaned == quote_asset
+            or not re.fullmatch(r'[A-Z0-9]{1,20}', cleaned)
+            or not any(ch.isalpha() for ch in cleaned)
+        ):
             invalid.append(token[:24])
             continue
         symbol = cleaned if cleaned.endswith(quote_asset) else f"{cleaned}{quote_asset}"
@@ -589,10 +593,10 @@ class Database:
                     INSERT OR IGNORE INTO coins (symbol, base_asset, is_new_listing, in_general_list, potential_rating)
                     VALUES (?, ?, 0, 1, 'STANDARD')
                 ''', (symbol, base))
-            # Automatically deactivate known delisted symbols from older DB seeds
+            # Automatically deactivate known spot-delisted symbols from older DB seeds
             for dead in Config.KNOWN_DELISTED_SYMBOLS:
                 cursor.execute(
-                    "UPDATE coins SET in_general_list = 0, potential_rating = 'DELISTED' WHERE symbol = ?",
+                    "UPDATE coins SET in_general_list = 0, potential_rating = 'DELISTED' WHERE symbol = ? AND in_general_list = 1",
                     (dead,),
                 )
             self.conn.commit()
@@ -883,14 +887,21 @@ class Database:
             ))
             self.conn.commit()
 
-    def mark_delisted_coins(self, active_exchange_symbols: Set[str]) -> List[str]:
+    def mark_delisted_coins(
+        self,
+        active_exchange_symbols: Set[str],
+        include_custom: bool = True,
+    ) -> List[str]:
         """Deactivates tracked coins that are no longer actively trading on Binance."""
         if not active_exchange_symbols:
             return []
         deactivated: List[str] = []
         with self._lock:
             cursor = self.conn.cursor()
-            cursor.execute("SELECT symbol FROM coins WHERE in_general_list = 1 OR potential_rating != 'DELISTED'")
+            if include_custom:
+                cursor.execute("SELECT symbol FROM coins WHERE in_general_list = 1 OR potential_rating != 'DELISTED'")
+            else:
+                cursor.execute("SELECT symbol FROM coins WHERE in_general_list = 1")
             for row in cursor.fetchall():
                 sym = row['symbol']
                 if sym not in active_exchange_symbols:
@@ -1387,10 +1398,12 @@ class BinanceAPI:
             cls._instance.api_key = api_key or Config.BINANCE_API_KEY
             cls._instance.api_secret = api_secret or Config.BINANCE_API_SECRET
             cls._instance.base_url = "https://api.binance.com/api/v3"
+            cls._instance.futures_base_url = "https://fapi.binance.com/fapi/v1"
             cls._instance._thread_local = threading.local()
             cls._instance._bulk_lock = threading.Lock()
-            cls._instance._bulk_cache: Dict[str, Dict[str, float]] = {}
+            cls._instance._bulk_cache: Dict[str, Dict[str, Any]] = {}
             cls._instance._bulk_cache_ts: float = 0.0
+            cls._instance._futures_only_symbols: Set[str] = set()
         return cls._instance
 
     def _get_session(self) -> requests.Session:
@@ -1403,8 +1416,15 @@ class BinanceAPI:
             self._thread_local.session = sess
         return sess
 
-    def _make_request(self, endpoint: str, params: Optional[Dict] = None, signed: bool = False) -> Any:
-        url = f"{self.base_url}/{endpoint}"
+    def _make_request(
+        self,
+        endpoint: str,
+        params: Optional[Dict] = None,
+        signed: bool = False,
+        base_url: Optional[str] = None,
+        quiet_400: bool = False,
+    ) -> Any:
+        url = f"{base_url or self.base_url}/{endpoint}"
         headers = {'X-MBX-APIKEY': self.api_key} if self.api_key else {}
 
         if signed and self.api_secret:
@@ -1427,12 +1447,66 @@ class BinanceAPI:
             )
             response.raise_for_status()
             return response.json()
+        except requests.HTTPError as e:
+            status_code = e.response.status_code if e.response is not None else None
+            if not (quiet_400 and status_code == 400):
+                logger.error("Request error to %s: %s", url, str(e))
+            return {'error': str(e), 'status_code': status_code}
         except Exception as e:
-            logger.error("Request error to %s: %s", endpoint, str(e))
+            logger.error("Request error to %s: %s", url, str(e))
             return {'error': str(e)}
 
+    def _request_with_futures_fallback(self, symbol: str, endpoint: str, params: Dict[str, Any]) -> Any:
+        """Queries Binance Spot first and automatically falls back to USD-M Futures for futures-only symbols."""
+        sym = symbol.upper()
+        with self._bulk_lock:
+            prefer_futures = sym in self._futures_only_symbols
+
+        if prefer_futures:
+            fut = self._make_request(endpoint, params, base_url=self.futures_base_url)
+            if not (isinstance(fut, dict) and 'error' in fut):
+                return fut
+            return self._make_request(endpoint, params)
+
+        spot = self._make_request(endpoint, params, quiet_400=True)
+        if not (isinstance(spot, dict) and 'error' in spot):
+            return spot
+
+        fut = self._make_request(endpoint, params, base_url=self.futures_base_url, quiet_400=True)
+        if not (isinstance(fut, dict) and 'error' in fut):
+            with self._bulk_lock:
+                self._futures_only_symbols.add(sym)
+            return fut
+
+        logger.error("Request error to %s for %s on both Spot and Futures: %s", endpoint, sym, spot.get('error'))
+        return spot
+
+    @staticmethod
+    def _parse_bulk_tickers(data: Any, market: str, skip_delivery: bool = False) -> Dict[str, Dict[str, Any]]:
+        if not isinstance(data, list):
+            return {}
+        results: Dict[str, Dict[str, Any]] = {}
+        for item in data:
+            symbol = item.get('symbol')
+            if not symbol or (skip_delivery and '_' in symbol):
+                continue
+            try:
+                results[symbol] = {
+                    'price': float(item.get('lastPrice', 0)),
+                    'change': float(item.get('priceChangePercent', 0)),
+                    'volume': float(item.get('volume', 0)),
+                    'quote_volume': float(item.get('quoteVolume', 0)),
+                    'high': float(item.get('highPrice', 0)),
+                    'low': float(item.get('lowPrice', 0)),
+                    'count': int(item.get('count', 0)),
+                    'market': market,
+                }
+            except (TypeError, ValueError):
+                continue
+        return results
+
     def get_ticker_price(self, symbol: str) -> Dict:
-        return self._make_request('ticker/price', {'symbol': symbol.upper()})
+        return self._request_with_futures_fallback(symbol, 'ticker/price', {'symbol': symbol.upper()})
 
     def get_klines(
         self,
@@ -1451,12 +1525,12 @@ class BinanceAPI:
             params['startTime'] = int(start_time)
         if end_time is not None:
             params['endTime'] = int(end_time)
-        return self._make_request('klines', params)
+        return self._request_with_futures_fallback(symbol, 'klines', params)
 
     def get_24hr_ticker(self, symbol: str) -> Dict:
-        return self._make_request('ticker/24hr', {'symbol': symbol.upper()})
+        return self._request_with_futures_fallback(symbol, 'ticker/24hr', {'symbol': symbol.upper()})
 
-    def get_all_24hr_tickers(self, force_refresh: bool = False) -> Dict[str, Dict[str, float]]:
+    def get_all_24hr_tickers(self, force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
         now_ts = time.time()
         with self._bulk_lock:
             if (
@@ -1466,38 +1540,38 @@ class BinanceAPI:
             ):
                 return dict(self._bulk_cache)
 
-        data = self._make_request('ticker/24hr')
-        if isinstance(data, dict) and 'error' in data:
-            return {}
-        results: Dict[str, Dict[str, float]] = {}
-        for item in data:
-            symbol = item.get('symbol')
-            if not symbol:
-                continue
-            try:
-                results[symbol] = {
-                    'price': float(item.get('lastPrice', 0)),
-                    'change': float(item.get('priceChangePercent', 0)),
-                    'volume': float(item.get('volume', 0)),
-                    'quote_volume': float(item.get('quoteVolume', 0)),
-                    'high': float(item.get('highPrice', 0)),
-                    'low': float(item.get('lowPrice', 0)),
-                    'count': int(item.get('count', 0)),
-                }
-            except (TypeError, ValueError):
-                continue
+        spot_data = self._make_request('ticker/24hr')
+        spot_results = self._parse_bulk_tickers(spot_data, market='spot')
 
-        if results:
+        futures_data = self._make_request('ticker/24hr', base_url=self.futures_base_url)
+        futures_results = self._parse_bulk_tickers(futures_data, market='futures', skip_delivery=True)
+
+        merged: Dict[str, Dict[str, Any]] = dict(spot_results)
+        futures_only: Set[str] = set()
+        for sym, f_ticker in futures_results.items():
+            if f_ticker['price'] <= 0 or f_ticker['count'] <= 0:
+                continue
+            s_ticker = spot_results.get(sym)
+            if not s_ticker or s_ticker['price'] <= 0 or s_ticker['count'] <= 0:
+                merged[sym] = f_ticker
+                futures_only.add(sym)
+
+        if merged:
             with self._bulk_lock:
-                self._bulk_cache = results
+                self._bulk_cache = merged
                 self._bulk_cache_ts = time.time()
-        return dict(results)
+                if spot_results and futures_results:
+                    self._futures_only_symbols = futures_only
+        return dict(merged)
 
     def get_exchange_info(self) -> Dict[str, Any]:
         return self._make_request('exchangeInfo')
 
+    def get_futures_exchange_info(self) -> Dict[str, Any]:
+        return self._make_request('exchangeInfo', base_url=self.futures_base_url)
+
     def get_order_book(self, symbol: str, limit: int = 20) -> Dict[str, Any]:
-        return self._make_request('depth', {'symbol': symbol.upper(), 'limit': limit})
+        return self._request_with_futures_fallback(symbol, 'depth', {'symbol': symbol.upper(), 'limit': limit})
 
     def get_first_listing_kline(self, symbol: str) -> Optional[Tuple[datetime, float]]:
         klines = self.get_klines(symbol, interval='1d', limit=1, start_time=0)
@@ -2438,9 +2512,20 @@ class NewCoinAnalyzer:
             if self._is_eligible_usdt_pair(info):
                 eligible_pairs[info['symbol'].upper()] = info['baseAsset'].upper()
 
+        # Include active USD-M Futures symbols so user-added futures-only coins are not pruned as delisted
+        futures_loaded = False
+        if hasattr(self.binance_api, 'get_futures_exchange_info'):
+            futures_info = self.binance_api.get_futures_exchange_info()
+            if isinstance(futures_info, dict) and isinstance(futures_info.get('symbols'), list):
+                futures_loaded = True
+                for info in futures_info['symbols']:
+                    sym = (info.get('symbol') or '').upper()
+                    if sym and '_' not in sym and info.get('status') == 'TRADING':
+                        all_trading_symbols.add(sym)
+
         # Automatically deactivate delisted pairs (only when exchangeInfo looks complete)
         if len(all_trading_symbols) >= self.min_symbols_for_prune:
-            pruned = self.database.mark_delisted_coins(all_trading_symbols)
+            pruned = self.database.mark_delisted_coins(all_trading_symbols, include_custom=futures_loaded)
             if pruned:
                 logger.info("Pruned delisted Binance symbols from active lists: %s", ', '.join(pruned))
 
@@ -3725,21 +3810,30 @@ class TelegramBot:
 
         user_coins = set(self.database.get_user_subscribed_coins(user_id))
         for sym in symbols:
-            ticker = tickers.get(sym)
+            resolved_sym = sym
+            ticker = tickers.get(resolved_sym)
+            if (not ticker or ticker.get('price', 0.0) <= 0 or ticker.get('count', 0) <= 0) and not sym.startswith('1000'):
+                alt_sym = f"1000{sym}"
+                alt_ticker = tickers.get(alt_sym)
+                if alt_ticker and alt_ticker.get('price', 0.0) > 0 and alt_ticker.get('count', 0) > 0:
+                    resolved_sym = alt_sym
+                    ticker = alt_ticker
             if not ticker or ticker.get('price', 0.0) <= 0 or ticker.get('count', 0) <= 0:
                 result['not_found'].append(sym)
                 continue
-            if sym in user_coins:
-                result['existing'].append(sym)
+            if resolved_sym in user_coins:
+                if resolved_sym not in result['existing']:
+                    result['existing'].append(resolved_sym)
                 continue
             self.database.register_custom_coin(
-                sym,
-                sym[:-4],
+                resolved_sym,
+                resolved_sym[:-4],
                 current_price=ticker.get('price', 0.0),
                 volume_24h_quote=ticker.get('quote_volume', 0.0),
             )
-            self.database.subscribe_user_to_coin(user_id, sym)
-            result['added'].append(sym)
+            self.database.subscribe_user_to_coin(user_id, resolved_sym)
+            user_coins.add(resolved_sym)
+            result['added'].append(resolved_sym)
         return result
 
     @staticmethod
