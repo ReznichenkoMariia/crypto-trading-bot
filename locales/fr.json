@@ -32,6 +32,7 @@
   "btn_decisions_history": "Journal des décisions",
   "btn_to_sources": "Retour aux Sources IA",
   "btn_change_lang": "Changer la langue",
+  "btn_add_coin": "Ajouter une crypto",
 
   "lang_choose_first": "<b>Crypto Trading Bot</b>\n\nChoisissez votre langue (par défaut : <b>English</b>) :",
   "lang_choose_menu": "<b>Langue</b>\n\nActuelle : <b>{current_lang}</b>\nChoisissez une langue :",
@@ -43,7 +44,7 @@
   "unit_day": "j",
 
   "welcome": "<b>Crypto Trading Bot</b>\n\n• Prix Binance, statistiques, indicateurs, figures et signaux ML\n• Rapports périodiques selon votre intervalle (actuel : <b>{interval}</b>)\n• Vérification IA des canaux Telegram sur Binance avec classement automatique\n• Détection, notation et abonnements aux nouveaux listings Binance\n\nChangez de langue à tout moment via <b>Langue</b> ou /language.",
-  "help_text": "<b>Commandes</b>\n\n• /start — Menu principal\n• /language — Changer de langue\n• /interval <code>&lt;durée&gt;</code> — Intervalle des rapports (ex. <code>30</code>, <code>2h</code>, <code>1d</code>)\n• /add_source <code>@canal</code> — Ajouter un canal Telegram public\n• /analyze_post <code>@canal texte</code> — Vérifier un message sur Binance\n• /cancel — Annuler la saisie\n• /help — Afficher les commandes",
+  "help_text": "<b>Commandes</b>\n\n• /start — Menu principal\n• /language — Changer de langue\n• /interval <code>&lt;durée&gt;</code> — Intervalle des rapports (ex. <code>30</code>, <code>2h</code>, <code>1d</code>)\n• /add_coin <code>TICKER</code> — Ajouter des cryptos absentes de la liste\n• /add_source <code>@canal</code> — Ajouter un canal Telegram public\n• /analyze_post <code>@canal texte</code> — Vérifier un message sur Binance\n• /cancel — Annuler la saisie\n• /help — Afficher les commandes",
   "returning_main": "Menu principal.",
   "choose_section": "Choisissez une section :",
   "cancelled": "Action annulée.",
@@ -85,6 +86,16 @@
   "toast_removed_general": "Retirée de la liste générale",
   "toast_sub_coin_on": "Abonné à {symbol}",
   "toast_sub_coin_off": "Désabonné de {symbol}",
+
+  "add_coin_prompt": "<b>Ajouter des cryptos</b>\n\nEnvoyez un ou plusieurs tickers Binance séparés par des espaces ou des virgules (ex. <code>TIA</code>, <code>ENA FET</code>, <code>JUPUSDT</code>).\nLes paires USDT sont utilisées par défaut. Jusqu’à {max} cryptos par requête.",
+  "add_coin_checking": "Vérification des tickers sur Binance...",
+  "add_coin_result_hdr": "<b>Ajouter des cryptos</b>",
+  "add_coin_added": "Ajoutées à Mes cryptos : <b>{symbols}</b>",
+  "add_coin_existing": "Déjà dans Mes cryptos : {symbols}",
+  "add_coin_not_found": "Introuvables sur Binance (paire USDT) : {symbols}",
+  "add_coin_none": "Aucun ticker valide. Exemple : <code>TIA</code> ou <code>ENAUSDT</code>.",
+  "add_coin_error": "Binance est temporairement indisponible. Réessayez plus tard.",
+  "add_coin_footer": "Les cryptos ajoutées apparaissent en premier dans Prix et Signaux IA et sont incluses dans vos rapports et alertes.",
 
   "sources_title": "<b>Sources d'information IA</b>",
   "sources_engine": "Moteur : <code>{provider}</code> | Source primaire : <b>Binance</b>",

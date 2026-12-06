@@ -16,6 +16,7 @@ Asynchronous Telegram bot for Binance spot market monitoring, combined technical
 - Multi-factor trading signals (technical indicators, 22 patterns, ML forecast, verified source sentiment)
 - Automated verification, scoring, and replacement of Telegram signal sources with decision history
 - Newly listed coin discovery, potential scoring, general-list management, and per-user coin subscriptions
+- Manual addition of any Binance-traded coin outside the default list, validated against live exchange data and added to the user's personal watchlist
 - Configurable scheduled report intervals per user and alert deduplication
 - Full localization across 10 languages (`en`, `uk`, `ru`, `es`, `de`, `fr`, `pt`, `tr`, `zh`, `ja`), defaulting to English with a first-launch selector and on-demand switching for all menus, cards, reports, and alerts
 
@@ -28,6 +29,7 @@ Interactive menu sections: **Prices**, **AI Signals**, **New Listings**, **AI So
 | `/start` | Initial language selection and main menu |
 | `/language` | Switch bot interface and content language |
 | `/interval <duration>` | Set scheduled report interval (e.g. `30`, `2h`, `1d`) |
+| `/add_coin <tickers>` | Add one or more coins not in the default list (e.g. `TIA`, `ENA FET`) |
 | `/add_source <@channel>` | Submit a public Telegram channel for Binance verification |
 | `/analyze_post <@channel> <text>` | Verify a single trading post against Binance |
 | `/help` | Display available commands |

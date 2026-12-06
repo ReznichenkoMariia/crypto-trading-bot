@@ -416,7 +416,64 @@ class TestCryptoTradingBot(unittest.IsolatedAsyncioTestCase):
         finally:
             await tg_bot.bot.session.close()
 
-    # 8. RSI edge case & ML training
+    # 8. Manual addition of coins outside the default list
+    async def test_manual_coin_addition(self):
+        valid, invalid = trading_bot.parse_coin_symbols('tia, $ENA fet/usdt JUPUSDT tia usdt ???')
+        self.assertEqual(valid, ['TIAUSDT', 'ENAUSDT', 'FETUSDT', 'JUPUSDT'])
+        self.assertEqual(invalid, ['usdt', '???'])
+
+        self.fake_binance.tickers_24h = {
+            'BTCUSDT': {'price': 96000.0, 'change': 1.0, 'volume': 1, 'quote_volume': 1e9, 'high': 1, 'low': 1, 'count': 1000},
+            'TIAUSDT': {'price': 5.2, 'change': 3.1, 'volume': 1, 'quote_volume': 4e7, 'high': 5.5, 'low': 5.0, 'count': 9000},
+            'ENAUSDT': {'price': 0.8, 'change': -1.2, 'volume': 1, 'quote_volume': 2e7, 'high': 0.9, 'low': 0.7, 'count': 8000},
+            'HALTEDUSDT': {'price': 1.0, 'change': 0.0, 'volume': 0, 'quote_volume': 0.0, 'high': 1, 'low': 1, 'count': 0},
+        }
+        tg_bot = trading_bot.TelegramBot(
+            '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk', database=self.db, binance_api=self.fake_binance
+        )
+        try:
+            result = tg_bot.add_custom_coins_for_user(77, 'TIA ena halted NOPECOIN')
+            self.assertEqual(result['added'], ['TIAUSDT', 'ENAUSDT'])
+            self.assertEqual(result['not_found'], ['HALTEDUSDT', 'NOPECOINUSDT'])
+            self.assertFalse(result['error'])
+
+            # Coin is tracked and in the user's list, but not pushed into the shared general list
+            tia = self.db.get_coin('TIAUSDT')
+            self.assertIsNotNone(tia)
+            self.assertFalse(tia.in_general_list)
+            self.assertNotIn('TIAUSDT', self.db.get_general_symbols())
+            self.assertIn('TIAUSDT', self.db.get_user_subscribed_coins(77))
+
+            # Adding again reports it as already present
+            again = tg_bot.add_custom_coins_for_user(77, 'tiausdt')
+            self.assertEqual(again['existing'], ['TIAUSDT'])
+            self.assertEqual(again['added'], [])
+
+            # Added coins appear first in the user's Prices keyboard, with an "Add coin" button
+            kb = tg_bot.get_paginated_symbols_keyboard('price', 0, 77, 'en')
+            callbacks = [b.callback_data for row in kb.inline_keyboard for b in row]
+            self.assertEqual(callbacks[0], 'price_ENAUSDT')
+            self.assertIn('price_TIAUSDT', callbacks[:2])
+            self.assertIn('coin_add', callbacks)
+            # Other users do not see someone else's custom coins
+            other_cbs = [b.callback_data for row in tg_bot.get_paginated_symbols_keyboard('price', 0, 78, 'en').inline_keyboard for b in row]
+            self.assertNotIn('price_TIAUSDT', other_cbs)
+
+            # Exchange unavailable -> error message, nothing added
+            self.fake_binance.tickers_24h = {}
+            failed = tg_bot.add_custom_coins_for_user(77, 'SUI')
+            self.assertTrue(failed['error'])
+
+            for code, _ in i18n.SUPPORTED_LANGUAGES:
+                text = tg_bot.format_add_coins_result(result, code)
+                self.assertIn('TIAUSDT', text)
+                self.assertIn('NOPECOINUSDT', text)
+                self.assertIn('10', i18n.tr(code, 'add_coin_prompt', max=10))
+                self.assertIn('/add_coin', i18n.tr(code, 'help_text'))
+        finally:
+            await tg_bot.bot.session.close()
+
+    # 9. RSI edge case & ML training
     def test_rsi_all_gains_and_ml_training(self):
         self.assertEqual(trading_bot.TradingSignalGenerator.calculate_rsi([float(i) for i in range(1, 25)]), 100.0)
         predictor = trading_bot.MLPredictor()

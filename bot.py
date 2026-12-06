@@ -128,6 +128,26 @@ def normalize_telegram_source(raw: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def parse_coin_symbols(raw: str, limit: int = 10, quote_asset: str = 'USDT') -> Tuple[List[str], List[str]]:
+    """
+    Parses user-entered tickers (e.g. 'tia, $ENA fet/usdt JUPUSDT') into unique Binance
+    pair symbols ('TIAUSDT', 'ENAUSDT', ...). Returns (valid_symbols, invalid_tokens).
+    """
+    valid: List[str] = []
+    invalid: List[str] = []
+    for token in re.split(r'[\s,;]+', (raw or '').strip()):
+        if not token:
+            continue
+        cleaned = re.sub(r'[$#/\-_.]', '', token).upper()
+        if cleaned == quote_asset or not re.fullmatch(r'[A-Z0-9]{2,20}', cleaned):
+            invalid.append(token[:24])
+            continue
+        symbol = cleaned if cleaned.endswith(quote_asset) else f"{cleaned}{quote_asset}"
+        if symbol not in valid:
+            valid.append(symbol)
+    return valid[:limit], invalid
+
+
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
@@ -229,6 +249,7 @@ class Config:
     TICKER_BULK_CACHE_SECONDS = 15
     MODEL_UPDATE_INTERVAL = 3600
     COINS_PER_PAGE = 18
+    MAX_COINS_PER_ADD = 10
 
 
 # ============================================================================
@@ -719,7 +740,7 @@ class Database:
         with self._lock:
             cursor = self.conn.cursor()
             cursor.execute(
-                'SELECT symbol FROM user_coin_subscriptions WHERE user_id = ? ORDER BY subscribed_at DESC',
+                'SELECT symbol FROM user_coin_subscriptions WHERE user_id = ? ORDER BY subscribed_at DESC, rowid DESC',
                 (user_id,),
             )
             return [r['symbol'] for r in cursor.fetchall()]
@@ -828,6 +849,38 @@ class Database:
                 'UPDATE coins SET in_general_list = ? WHERE symbol = ?',
                 (1 if in_general else 0, symbol.upper()),
             )
+            self.conn.commit()
+
+    def register_custom_coin(
+        self,
+        symbol: str,
+        base_asset: str,
+        current_price: float = 0.0,
+        volume_24h_quote: float = 0.0,
+    ):
+        """Starts tracking a user-requested coin without adding it to the shared general list."""
+        with self._lock:
+            cursor = self.conn.cursor()
+            cursor.execute('''
+                INSERT INTO coins (
+                    symbol, base_asset, is_new_listing, in_general_list, potential_rating,
+                    current_price, volume_24h_quote, last_analyzed_at
+                )
+                VALUES (?, ?, 0, 0, 'STANDARD', ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    potential_rating = CASE
+                        WHEN coins.potential_rating = 'DELISTED' THEN 'STANDARD'
+                        ELSE coins.potential_rating
+                    END,
+                    current_price = excluded.current_price,
+                    volume_24h_quote = excluded.volume_24h_quote
+            ''', (
+                symbol.upper(),
+                base_asset.upper(),
+                current_price,
+                volume_24h_quote,
+                utc_now().isoformat(sep=' '),
+            ))
             self.conn.commit()
 
     def mark_delisted_coins(self, active_exchange_symbols: Set[str]) -> List[str]:
@@ -3263,6 +3316,7 @@ class MenuButtonFilter(BaseFilter):
 class BotStates(StatesGroup):
     waiting_custom_interval = State()
     waiting_new_source = State()
+    waiting_add_coin = State()
 
 
 # ============================================================================
@@ -3395,8 +3449,18 @@ class TelegramBot:
         user_id: Optional[int] = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> InlineKeyboardMarkup:
-        coins = self.database.get_all_tracked_coins() if section == 'mycoin' else self.database.get_general_coins()
-        user_coins = set(self.database.get_user_subscribed_coins(user_id)) if user_id else set()
+        user_coin_list = self.database.get_user_subscribed_coins(user_id) if user_id else []
+        user_coins = set(user_coin_list)
+        if section == 'mycoin':
+            coins = self.database.get_all_tracked_coins()
+        else:
+            # User's own coins (including manually added ones) first, then the general list
+            personal = [
+                c for c in (self.database.get_coin(s) for s in user_coin_list)
+                if c is not None and c.potential_rating != 'DELISTED'
+            ]
+            personal_set = {c.symbol for c in personal}
+            coins = personal + [c for c in self.database.get_general_coins() if c.symbol not in personal_set]
 
         per_page = Config.COINS_PER_PAGE
         total_pages = max(1, math.ceil(len(coins) / per_page))
@@ -3423,6 +3487,19 @@ class TelegramBot:
         if page < total_pages - 1:
             nav_row.append(InlineKeyboardButton(text=tr(lang, 'btn_next'), callback_data=f"page_{section}_{page + 1}"))
         builder.row(*nav_row)
+        builder.row(InlineKeyboardButton(text=tr(lang, 'btn_add_coin'), callback_data="coin_add"))
+        builder.row(InlineKeyboardButton(text=tr(lang, 'btn_main_menu'), callback_data="back_main"))
+        return builder.as_markup()
+
+    def get_add_coins_result_keyboard(self, added: List[str], lang: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
+        builder = InlineKeyboardBuilder()
+        for sym in added:
+            builder.button(text=sym, callback_data=f"price_{sym}")
+        builder.adjust(3)
+        builder.row(
+            InlineKeyboardButton(text=tr(lang, 'btn_add_coin'), callback_data="coin_add"),
+            InlineKeyboardButton(text=tr(lang, 'btn_my_coins'), callback_data="my_coins_0"),
+        )
         builder.row(InlineKeyboardButton(text=tr(lang, 'btn_main_menu'), callback_data="back_main"))
         return builder.as_markup()
 
@@ -3627,6 +3704,69 @@ class TelegramBot:
             patterns=patterns_text,
             reasoning="\n".join(reasoning_lines),
             time=utc_now().strftime('%H:%M:%S'),
+        )
+
+    # --- Manual coin addition (coins outside the default list) ---
+
+    def add_custom_coins_for_user(self, user_id: int, raw_text: str) -> Dict[str, Any]:
+        """
+        Validates tickers against live Binance data and adds tradable USDT pairs
+        to the user's personal coin list (My Coins).
+        """
+        symbols, invalid = parse_coin_symbols(raw_text, limit=Config.MAX_COINS_PER_ADD)
+        result: Dict[str, Any] = {'added': [], 'existing': [], 'not_found': list(invalid), 'error': False}
+        if not symbols:
+            return result
+
+        tickers = self.binance_api.get_all_24hr_tickers()
+        if not tickers:
+            result['error'] = True
+            return result
+
+        user_coins = set(self.database.get_user_subscribed_coins(user_id))
+        for sym in symbols:
+            ticker = tickers.get(sym)
+            if not ticker or ticker.get('price', 0.0) <= 0 or ticker.get('count', 0) <= 0:
+                result['not_found'].append(sym)
+                continue
+            if sym in user_coins:
+                result['existing'].append(sym)
+                continue
+            self.database.register_custom_coin(
+                sym,
+                sym[:-4],
+                current_price=ticker.get('price', 0.0),
+                volume_24h_quote=ticker.get('quote_volume', 0.0),
+            )
+            self.database.subscribe_user_to_coin(user_id, sym)
+            result['added'].append(sym)
+        return result
+
+    @staticmethod
+    def format_add_coins_result(result: Dict[str, Any], lang: str = DEFAULT_LANGUAGE) -> str:
+        if result.get('error'):
+            return tr(lang, 'add_coin_error')
+        added, existing, not_found = result['added'], result['existing'], result['not_found']
+        if not (added or existing or not_found):
+            return tr(lang, 'add_coin_none')
+        lines = [tr(lang, 'add_coin_result_hdr') + "\n"]
+        if added:
+            lines.append(tr(lang, 'add_coin_added', symbols=', '.join(added)))
+        if existing:
+            lines.append(tr(lang, 'add_coin_existing', symbols=', '.join(existing)))
+        if not_found:
+            lines.append(tr(lang, 'add_coin_not_found', symbols=html.escape(', '.join(not_found))))
+        if added:
+            lines.append("\n" + tr(lang, 'add_coin_footer'))
+        return "\n".join(lines)
+
+    async def _process_add_coins(self, message: Message, raw_input: str, lang: str):
+        status_msg = await message.answer(tr(lang, 'add_coin_checking'))
+        result = await asyncio.to_thread(self.add_custom_coins_for_user, message.from_user.id, raw_input)
+        await self._safe_edit_text(
+            status_msg,
+            self.format_add_coins_result(result, lang),
+            reply_markup=self.get_add_coins_result_keyboard(result['added'], lang),
         )
 
     async def build_user_report(self, user: UserSettings) -> str:
@@ -3880,6 +4020,33 @@ class TelegramBot:
             await callback.answer(tr(user.language, 'report_generating'))
             report = await self.build_user_report(user)
             await self._send_long_message(callback.message.chat.id, report)
+
+        # --- Manual coin addition ---
+
+        @self.dp.message(Command("add_coin", "add_coins"))
+        async def cmd_add_coin(message: Message, state: FSMContext):
+            await state.clear()
+            lang = self.database.ensure_user(message.from_user.id, message.from_user.username).language
+            parts = (message.text or '').split(maxsplit=1)
+            if len(parts) < 2:
+                await state.set_state(BotStates.waiting_add_coin)
+                await message.answer(
+                    tr(lang, 'add_coin_prompt', max=Config.MAX_COINS_PER_ADD),
+                    reply_markup=self.get_cancel_keyboard(lang),
+                )
+                return
+            await self._process_add_coins(message, parts[1], lang)
+
+        @self.dp.callback_query(F.data == "coin_add")
+        async def cb_coin_add(callback: types.CallbackQuery, state: FSMContext):
+            lang = self.database.get_user_language(callback.from_user.id)
+            await state.set_state(BotStates.waiting_add_coin)
+            await self._safe_edit_text(
+                callback.message,
+                tr(lang, 'add_coin_prompt', max=Config.MAX_COINS_PER_ADD),
+                reply_markup=self.get_cancel_keyboard(lang),
+            )
+            await callback.answer()
 
         # --- New Coins (discovery, potential analysis, general list, user coin sub) ---
 
@@ -4390,6 +4557,12 @@ class TelegramBot:
             lang = self.database.get_user_language(message.from_user.id)
             await self._process_new_source_submission(message, message.text or '', lang)
 
+        @self.dp.message(BotStates.waiting_add_coin)
+        async def handle_add_coin_input(message: Message, state: FSMContext):
+            await state.clear()
+            lang = self.database.get_user_language(message.from_user.id)
+            await self._process_add_coins(message, message.text or '', lang)
+
         @self.dp.message()
         async def handle_unknown(message: Message):
             user = self.database.ensure_user(message.from_user.id, message.from_user.username)
@@ -4698,6 +4871,7 @@ class TelegramBot:
                 BotCommand(command="start", description="Start / Main Menu"),
                 BotCommand(command="language", description="Choose or change language"),
                 BotCommand(command="interval", description="Set report interval"),
+                BotCommand(command="add_coin", description="Add coins not in the default list"),
                 BotCommand(command="add_source", description="Add Telegram channel for AI review"),
                 BotCommand(command="analyze_post", description="Verify a post against Binance"),
                 BotCommand(command="help", description="Show available commands"),
