@@ -556,10 +556,157 @@ class TestCryptoTradingBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], api.futures_base_url)
 
-    # 10. RSI edge case & ML training
+    # 10. Adaptive formatting, aliases, non-USDT pairs, My Coins isolation & report truncation note
+    async def test_formatting_aliases_isolation_and_report_overflow(self):
+        # Micro-cap & high-value formatting (no $0.0000 and no scientific notation)
+        self.assertEqual(trading_bot.format_quote_price(0.00001234, 'PEPEUSDT'), '$0.00001234')
+        self.assertEqual(trading_bot.format_quote_price(104523.45, 'BTCUSDT'), '$104,523.45')
+        self.assertEqual(trading_bot.format_quote_price(0.0581, 'FARTCOINUSDT'), '$0.0581')
+        self.assertEqual(trading_bot.format_quote_price(0.0362, 'ETHBTC'), '0.0362 BTC')
+        self.assertEqual(trading_bot.format_macd(0.00000123), '0.00000123')
+        self.assertIn('$0.00001234', i18n.format_pattern_desc('SUPPORT', 'en', level=0.00001234, symbol='PEPEUSDT'))
+
+        self.fake_binance.tickers_24h = {
+            'POLUSDT': {'price': 0.55, 'change': 2.0, 'volume': 1, 'quote_volume': 5e7, 'high': 0.6, 'low': 0.5, 'count': 5000, 'market': 'spot'},
+            'SUSDT': {'price': 0.72, 'change': 4.1, 'volume': 1, 'quote_volume': 4e7, 'high': 0.75, 'low': 0.68, 'count': 6000, 'market': 'spot'},
+            'ETHBTC': {'price': 0.0362, 'change': -0.5, 'volume': 1, 'quote_volume': 1200, 'high': 0.037, 'low': 0.035, 'count': 9000, 'market': 'spot'},
+            'EURCOINUSDC': {'price': 1.08, 'change': 0.2, 'volume': 1, 'quote_volume': 2e6, 'high': 1.09, 'low': 1.07, 'count': 800, 'market': 'spot'},
+            'FARTCOINUSDT': {'price': 0.0581, 'change': 8.5, 'volume': 1, 'quote_volume': 8e7, 'high': 0.06, 'low': 0.05, 'count': 30000, 'market': 'futures'},
+        }
+        tg_bot = trading_bot.TelegramBot(
+            '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk', database=self.db, binance_api=self.fake_binance
+        )
+        try:
+            res = tg_bot.add_custom_coins_for_user(10, 'MATIC ftm ETH/BTC EURCOIN FARTCOIN')
+            self.assertEqual(res['added'], ['POLUSDT', 'SUSDT', 'ETHBTC', 'EURCOINUSDC', 'FARTCOINUSDT'])
+            self.assertIn('MATIC → POLUSDT', res['renamed'])
+            self.assertIn('FTM → SUSDT', res['renamed'])
+            rendered = tg_bot.format_add_coins_result(res, 'en')
+            self.assertIn('FARTCOINUSDT [Futures]', rendered)
+            self.assertIn('MATIC → POLUSDT', rendered)
+
+            # My Coins puts user 10's subscribed coins FIRST and hides private coins from user 20
+            kb10 = tg_bot.get_paginated_symbols_keyboard('mycoin', 0, 10, 'en')
+            cbs10 = [b.callback_data for row in kb10.inline_keyboard for b in row]
+            self.assertIn('toggle_sub_FARTCOINUSDT_m_0', cbs10[:5])
+
+            kb20 = tg_bot.get_paginated_symbols_keyboard('mycoin', 0, 20, 'en')
+            cbs20 = [b.callback_data for row in kb20.inline_keyboard for b in row]
+            self.assertNotIn('toggle_sub_FARTCOINUSDT_m_0', cbs20)
+            self.assertNotIn('toggle_sub_ETHBTC_m_0', cbs20)
+
+            # Report overflow note when user subscribes to >10 coins
+            for sym in trading_bot.Config.SYMBOLS[:12]:
+                self.db.subscribe_user_to_coin(30, sym)
+            u30 = self.db.get_user_settings(30)
+            report = await tg_bot.build_user_report(u30)
+            self.assertIn('2 more coins', report)
+        finally:
+            await tg_bot.bot.session.close()
+
+    # 11. Nested HTML divs, trader_signals dedup, persistent cooldowns, WAL, retention & admin guard
+    async def test_parser_nested_divs_dedup_persistence_admin_and_forbidden(self):
+        nested_html = '''
+        <div class="tgme_widget_message" data-post="chan/501">
+          <div class="tgme_widget_message_text">
+            $BTCUSDT LONG
+            <div class="quote_block">entry: 95000</div>
+            target: 99500 breakout confirmed
+          </div>
+          <time datetime="2026-12-05T10:00:00+00:00"></time>
+        </div>
+        '''
+        posts = trading_bot.TelegramChannelParser().parse_html_posts(nested_html)
+        self.assertEqual(len(posts), 1)
+        self.assertIn('entry: 95000', posts[0]['text'])
+        self.assertIn('target: 99500', posts[0]['text'])
+
+        # SQLite WAL mode & trader_signals deduplication
+        mode = self.db.conn.execute('PRAGMA journal_mode').fetchone()[0]
+        self.assertEqual(mode.lower(), 'wal')
+        ts_now = trading_bot.utc_now()
+        sig = trading_bot.TraderSignal('@chan', 'BTCUSDT', 'BUY', 0.8, 'Long', ts_now, 95000.0)
+        self.assertTrue(self.db.save_trader_signal(sig))
+        self.assertFalse(self.db.save_trader_signal(sig))
+        self.assertEqual(len(self.db.get_recent_trader_signals(hours=1)), 1)
+
+        # Retention cleanup removes stale rows and keeps recent ones
+        old_ts = ts_now - timedelta(days=45)
+        self.db.save_trader_signal(trading_bot.TraderSignal('@chan', 'ETHUSDT', 'SELL', 0.7, 'Old', old_ts, 3000.0))
+        self.db.save_pattern_signal(trading_bot.PatternSignal('ETHUSDT', 'HAMMER', '1h', 0.7, 3000.0, old_ts))
+        deleted = self.db.cleanup_old_records(retention_days=30)
+        self.assertEqual(deleted['trader_signals'], 1)
+        self.assertEqual(deleted['pattern_signals'], 1)
+        self.assertEqual(len(self.db.get_recent_trader_signals(hours=1)), 1)
+
+        # Persistent price & volume alert cooldowns survive bot restart
+        t0 = datetime(2026, 12, 5, 12, 0, 0)
+        bot1 = trading_bot.TelegramBot(
+            '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk', database=self.db, binance_api=self.fake_binance
+        )
+        try:
+            self.assertTrue(bot1.should_emit_price_alert('BTCUSDT', 95000.0, 4.0, now=t0))
+            self.assertTrue(bot1.should_emit_volume_alert('BTCUSDT', now=t0))
+        finally:
+            await bot1.bot.session.close()
+
+        bot2 = trading_bot.TelegramBot(
+            '123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk', database=self.db, binance_api=self.fake_binance
+        )
+        try:
+            # Fresh in-memory MonitoringState still suppresses alert via SQLite cooldown table
+            self.assertFalse(bot2.should_emit_price_alert('BTCUSDT', 95100.0, 4.1, now=t0 + timedelta(minutes=20)))
+            self.assertFalse(bot2.should_emit_volume_alert('BTCUSDT', now=t0 + timedelta(minutes=20)))
+
+            # ADMIN_IDS enforcement (and cleanup after test)
+            prev_admins = list(trading_bot.Config.ADMIN_IDS)
+            try:
+                trading_bot.Config.ADMIN_IDS = [999]
+                self.assertTrue(trading_bot.Config.is_admin(999))
+                self.assertFalse(trading_bot.Config.is_admin(123))
+                user_cbs = [b.callback_data for r in bot2.get_sources_keyboard('en', user_id=123).inline_keyboard for b in r]
+                admin_cbs = [b.callback_data for r in bot2.get_sources_keyboard('en', user_id=999).inline_keyboard for b in r]
+                self.assertNotIn('src_add', user_cbs)
+                self.assertIn('src_add', admin_cbs)
+            finally:
+                trading_bot.Config.ADMIN_IDS = prev_admins
+
+            # TelegramForbiddenError auto-unsubscribes blocked user
+            from aiogram.exceptions import TelegramForbiddenError
+            from aiogram.methods import SendMessage
+            self.db.set_user_subscription(505, True, 'blocked_user')
+
+            async def raise_forbidden(*args, **kwargs):
+                raise TelegramForbiddenError(method=SendMessage(chat_id=505, text='x'), message='Forbidden: bot was blocked')
+
+            bot2.bot.send_message = raise_forbidden
+            ok = await bot2._send_to_subscriber(505, 'test alert')
+            self.assertFalse(ok)
+            self.assertFalse(self.db.get_user_settings(505).subscribed)
+        finally:
+            await bot2.bot.session.close()
+
+    # 12. RSI edge case, MACD parity & scale-invariant ML features
     def test_rsi_all_gains_and_ml_training(self):
+        import numpy as np
         self.assertEqual(trading_bot.TradingSignalGenerator.calculate_rsi([float(i) for i in range(1, 25)]), 100.0)
+
+        # MACD formula parity between MLPredictor and TradingSignalGenerator (adjust=False)
+        series = [100.0 + (i % 7) * 0.8 + i * 0.2 for i in range(60)]
+        self.assertEqual(
+            trading_bot.MLPredictor._calculate_macd(series),
+            trading_bot.TradingSignalGenerator.calculate_macd(series),
+        )
+
+        # Scale invariance: multiplying prices by 10,000x yields identical ML feature vector
         predictor = trading_bot.MLPredictor()
+        closes_low = np.array(series, dtype=float) * 0.0005
+        closes_high = np.array(series, dtype=float) * 5.0
+        vols = np.linspace(1000.0, 2000.0, len(series))
+        f_low = predictor._features_from_arrays(closes_low, vols)
+        f_high = predictor._features_from_arrays(closes_high, vols)
+        self.assertTrue(np.allclose(f_low, f_high, rtol=1e-9, atol=1e-12))
+
         klines = []
         price = 100.0
         for i in range(160):

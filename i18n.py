@@ -3,6 +3,8 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from config import format_price, format_quote_price
+
 DEFAULT_LANGUAGE = 'en'
 
 SUPPORTED_LANGUAGES: List[Tuple[str, str]] = [
@@ -139,10 +141,11 @@ def format_pattern_desc(
     pattern_type: str,
     lang: Optional[str] = DEFAULT_LANGUAGE,
     level: Optional[float] = None,
+    symbol: str = 'USDT',
 ) -> str:
     key = f'pat_desc_{pattern_type}'
     if level is not None and pattern_type in ('SUPPORT', 'RESISTANCE'):
-        return tr(lang, key, level=f"{level:.4f}")
+        return tr(lang, key, level=format_quote_price(level, symbol))
     translated = tr(lang, key, level='')
     return translated if translated != key else pattern_type
 
@@ -225,23 +228,23 @@ def format_claim_notes(notes_raw: str, lang: Optional[str] = DEFAULT_LANGUAGE) -
                 parts.append(tr(
                     lang,
                     'note_price_cmp',
-                    claimed=float(data['claimed_price']),
-                    exchange=float(data['exchange_price']),
+                    claimed=format_price(float(data['claimed_price'])),
+                    exchange=format_price(float(data['exchange_price'])),
                     err=float(data.get('price_error_pct', 0.0)),
                 ))
             if data.get('target_dir') == 'BUY' and data.get('target_price') is not None:
                 parts.append(tr(
                     lang,
                     'note_target_buy',
-                    target=float(data['target_price']),
-                    high=float(data.get('window_high', 0.0)),
+                    target=format_price(float(data['target_price'])),
+                    high=format_price(float(data.get('window_high', 0.0))),
                 ))
             elif data.get('target_dir') == 'SELL' and data.get('target_price') is not None:
                 parts.append(tr(
                     lang,
                     'note_target_sell',
-                    target=float(data['target_price']),
-                    low=float(data.get('window_low', 0.0)),
+                    target=format_price(float(data['target_price'])),
+                    low=format_price(float(data.get('window_low', 0.0))),
                 ))
             if data.get('actual_change_pct') is not None:
                 parts.append(tr(lang, 'note_exchange_move', chg=float(data['actual_change_pct'])))
